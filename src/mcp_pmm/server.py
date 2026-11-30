@@ -1,17 +1,42 @@
-"""MCP server implementation for the PMM API using FastMCP."""
+"""MCP server implementation for the PMM API using FastMCP (read-only tools)."""
 
 import json
 import logging
 import os
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
-from .client import PMMAPIError, PMMAuthenticationError, PMMClient, PMMPermissionError
+from .client import (
+    InvalidIdError,
+    PMMAPIError,
+    PMMAuthenticationError,
+    PMMClient,
+    PMMNotFoundError,
+    PMMPermissionError,
+    validate_id,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mcp-pmm")
 
-mcp = FastMCP("Percona Monitoring and Management")
+CHARACTER_LIMIT = 25000
+
+mcp = FastMCP("pmm_mcp")
+
+# Every tool only reads PMM state. QAN tools use POST but are read-only queries.
+READ_ONLY = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+
+Limit = Annotated[int, Field(ge=1, le=200, description="Max items to return (1-200)")]
+Offset = Annotated[int, Field(ge=0, description="Number of items to skip")]
 
 _client: PMMClient | None = None
 
@@ -24,235 +49,304 @@ def get_client() -> PMMClient:
     return _client
 
 
-def _fmt_json(data: object) -> str:
-    """Format data as indented JSON string."""
-    return json.dumps(data, indent=2, default=str, ensure_ascii=False)
+def tool(fn):
+    """Register a read-only tool."""
+    return mcp.tool(annotations=READ_ONLY)(fn)
 
 
-def _call(fn, *args, **kwargs) -> str:
-    """Run a client call and format the result or error."""
+def _dumps(data: Any) -> str:
+    return json.dumps(data, separators=(",", ":"), default=str, ensure_ascii=False)
+
+
+def _truncate(text: str) -> str:
+    """Cut a response that exceeds CHARACTER_LIMIT and say so."""
+    if len(text) <= CHARACTER_LIMIT:
+        return text
+    note = (
+        f"\n[truncated: response is {len(text)} chars, limit is {CHARACTER_LIMIT}. "
+        "Use limit/offset or narrower filters.]"
+    )
+    return text[: CHARACTER_LIMIT - len(note)] + note
+
+
+def _items(data: Any) -> list | None:
+    """Extract the list of items from a PMM list response.
+
+    One list key ({"services": [...]}) is returned as is. Several list keys
+    grouped by type ({"mysql": [...], "postgresql": [...]}) are flattened and
+    each item gets a "type" field.
+    """
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return None
+    lists = {k: v for k, v in data.items() if isinstance(v, list)}
+    if not lists:
+        return None if data else []
+    if len(lists) == 1:
+        return next(iter(lists.values()))
+    flat = []
+    for kind, values in lists.items():
+        for item in values:
+            flat.append({"type": kind, **item} if isinstance(item, dict) else item)
+    return flat
+
+
+def _paginate(data: Any, limit: int, offset: int) -> str:
+    items = _items(data)
+    if items is None:
+        return _truncate(_dumps(data))
+    total = len(items)
+    page = items[offset : offset + limit]
+    out = {"total_count": total, "offset": offset, "count": len(page), "items": page}
+    # Shrink the page until it fits, so the result stays valid JSON.
+    while len(_dumps(out)) > CHARACTER_LIMIT and len(page) > 1:
+        page = page[: len(page) // 2]
+        out.update(
+            count=len(page),
+            items=page,
+            truncated=True,
+            truncation_message=(
+                f"Page reduced to {len(page)} items to stay under {CHARACTER_LIMIT} chars. "
+                "Use next_offset to continue."
+            ),
+        )
+    next_offset = offset + len(page)
+    out["has_more"] = next_offset < total
+    out["next_offset"] = next_offset if next_offset < total else None
+    return _truncate(_dumps(out))
+
+
+async def _fetch(coro) -> Any:
+    """Await a client call and map errors to actionable tool errors."""
     try:
-        return _fmt_json(fn(*args, **kwargs))
+        return await coro
     except PMMAuthenticationError as e:
-        return f"❌ Not authenticated: {e}"
+        raise ToolError(f"Not authenticated: {e}") from e
     except PMMPermissionError as e:
-        return f"❌ Forbidden: {e}"
+        raise ToolError(f"Forbidden: {e}") from e
+    except PMMNotFoundError as e:
+        raise ToolError(str(e)) from e
     except PMMAPIError as e:
-        return f"❌ PMM error: {e} {e.details or ''}".strip()
+        raise ToolError(f"PMM error: {e} {e.details or ''}".strip()) from e
     except Exception as e:
         logger.exception("Unexpected error")
-        return f"❌ Error: {e}"
+        raise ToolError(f"Unexpected error: {type(e).__name__}") from e
+
+
+async def _get(path: str, params: dict | None = None) -> str:
+    return _truncate(_dumps(await _fetch(get_client().get(path, params))))
+
+
+async def _list(path: str, limit: int, offset: int, params: dict | None = None) -> str:
+    return _paginate(await _fetch(get_client().get(path, params)), limit, offset)
+
+
+def _id(value: str, kind: str) -> str:
+    try:
+        return validate_id(value, kind)
+    except InvalidIdError as e:
+        raise ToolError(str(e)) from e
 
 
 # ── Server ───────────────────────────────────────────────────
 
 
-@mcp.tool()
-def pmm_version() -> str:
+@tool
+async def pmm_version() -> str:
     """Get the PMM server and managed versions."""
-    return _call(get_client().get, "/v1/server/version")
+    return await _get("/v1/server/version")
 
 
-@mcp.tool()
-def pmm_readiness() -> str:
+@tool
+async def pmm_readiness() -> str:
     """Check whether the PMM server is ready."""
-    return _call(get_client().get, "/v1/server/readyz")
+    return await _get("/v1/server/readyz")
 
 
-@mcp.tool()
-def pmm_settings() -> str:
+@tool
+async def pmm_settings() -> str:
     """Get PMM server settings (read-only view)."""
-    return _call(get_client().get, "/v1/server/settings/readonly")
+    return await _get("/v1/server/settings/readonly")
 
 
-@mcp.tool()
-def pmm_check_updates() -> str:
+@tool
+async def pmm_check_updates() -> str:
     """Check whether a PMM update is available."""
-    return _call(get_client().get, "/v1/server/updates")
+    return await _get("/v1/server/updates")
 
 
 # ── Inventory ────────────────────────────────────────────────
 
 
-@mcp.tool()
-def pmm_list_nodes() -> str:
-    """List nodes registered in the PMM inventory."""
-    return _call(get_client().get, "/v1/inventory/nodes")
+@tool
+async def pmm_list_nodes(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List nodes registered in the PMM inventory (paginated, each item has a "type")."""
+    return await _list("/v1/inventory/nodes", limit, offset)
 
 
-@mcp.tool()
-def pmm_get_node(node_id: str) -> str:
-    """Get a node by id.
-
-    Args:
-        node_id: Node id (e.g. /node_id/...)
-    """
-    return _call(get_client().get, f"/v1/inventory/nodes/{node_id}")
+@tool
+async def pmm_get_node(
+    node_id: Annotated[str, Field(description="Node id: UUID or 'pmm-server'")],
+) -> str:
+    """Get a node by id."""
+    return await _get(f"/v1/inventory/nodes/{_id(node_id, 'node_id')}")
 
 
-@mcp.tool()
-def pmm_list_services() -> str:
-    """List monitored services (MySQL, PostgreSQL, MongoDB...)."""
-    return _call(get_client().get, "/v1/inventory/services")
+@tool
+async def pmm_list_services(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List monitored services (MySQL, PostgreSQL, MongoDB...), paginated, with a "type"."""
+    return await _list("/v1/inventory/services", limit, offset)
 
 
-@mcp.tool()
-def pmm_get_service(service_id: str) -> str:
-    """Get a service by id.
-
-    Args:
-        service_id: Service id (e.g. /service_id/...)
-    """
-    return _call(get_client().get, f"/v1/inventory/services/{service_id}")
+@tool
+async def pmm_get_service(
+    service_id: Annotated[str, Field(description="Service id (UUID)")],
+) -> str:
+    """Get a service by id."""
+    return await _get(f"/v1/inventory/services/{_id(service_id, 'service_id')}")
 
 
-@mcp.tool()
-def pmm_list_agents() -> str:
-    """List agents registered in the PMM inventory."""
-    return _call(get_client().get, "/v1/inventory/agents")
+@tool
+async def pmm_list_agents(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List agents registered in the PMM inventory (paginated, each item has a "type")."""
+    return await _list("/v1/inventory/agents", limit, offset)
 
 
-@mcp.tool()
-def pmm_get_agent(agent_id: str) -> str:
-    """Get an agent by id.
-
-    Args:
-        agent_id: Agent id (e.g. /agent_id/...)
-    """
-    return _call(get_client().get, f"/v1/inventory/agents/{agent_id}")
+@tool
+async def pmm_get_agent(
+    agent_id: Annotated[str, Field(description="Agent id: UUID or 'pmm-server'")],
+) -> str:
+    """Get an agent by id."""
+    return await _get(f"/v1/inventory/agents/{_id(agent_id, 'agent_id')}")
 
 
-@mcp.tool()
-def pmm_agent_logs(agent_id: str, limit: int = 100) -> str:
-    """Get the recent logs of an agent.
-
-    Args:
-        agent_id: Agent id
-        limit: Maximum number of log lines (default: 100)
-    """
-    return _call(get_client().get, f"/v1/inventory/agents/{agent_id}/logs", {"limit": limit})
+@tool
+async def pmm_agent_logs(
+    agent_id: Annotated[str, Field(description="Agent id: UUID or 'pmm-server'")],
+    limit: Annotated[int, Field(ge=1, le=1000, description="Max log lines (1-1000)")] = 100,
+) -> str:
+    """Get the recent logs of an agent."""
+    return await _get(f"/v1/inventory/agents/{_id(agent_id, 'agent_id')}/logs", {"limit": limit})
 
 
-@mcp.tool()
-def pmm_list_management_services() -> str:
-    """List services with their status, agents and node (management view)."""
-    return _call(get_client().get, "/v1/management/services")
+@tool
+async def pmm_list_management_services(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List services with their status, agents and node (management view, paginated)."""
+    return await _list("/v1/management/services", limit, offset)
 
 
-@mcp.tool()
-def pmm_list_management_nodes() -> str:
-    """List nodes with their status and agents (management view)."""
-    return _call(get_client().get, "/v1/management/nodes")
+@tool
+async def pmm_list_management_nodes(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List nodes with their status and agents (management view, paginated)."""
+    return await _list("/v1/management/nodes", limit, offset)
 
 
-@mcp.tool()
-def pmm_list_management_agents(service_id: str = "", node_id: str = "") -> str:
-    """List agents with their status (management view).
+@tool
+async def pmm_list_management_agents(
+    service_id: Annotated[str, Field(description="Service id to list agents for")] = "",
+    node_id: Annotated[str, Field(description="Node id to list agents for")] = "",
+    limit: Limit = 50,
+    offset: Offset = 0,
+) -> str:
+    """List agents with their status (management view, paginated).
 
     Exactly one of service_id or node_id is required by PMM.
-
-    Args:
-        service_id: Service id to list agents for
-        node_id: Node id to list agents for
     """
     if bool(service_id) == bool(node_id):
-        return "❌ Provide exactly one of service_id or node_id"
-    params = {"service_id": service_id} if service_id else {"node_id": node_id}
-    return _call(get_client().get, "/v1/management/agents", params)
+        raise ToolError("Provide exactly one of service_id or node_id")
+    if service_id:
+        params = {"service_id": _id(service_id, "service_id")}
+    else:
+        params = {"node_id": _id(node_id, "node_id")}
+    return await _list("/v1/management/agents", limit, offset, params)
 
 
 # ── Advisors ─────────────────────────────────────────────────
 
 
-@mcp.tool()
-def pmm_list_advisors() -> str:
-    """List available advisors."""
-    return _call(get_client().get, "/v1/advisors")
+@tool
+async def pmm_list_advisors(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List available advisors (paginated)."""
+    return await _list("/v1/advisors", limit, offset)
 
 
-@mcp.tool()
-def pmm_list_advisor_checks() -> str:
-    """List advisor checks."""
-    return _call(get_client().get, "/v1/advisors/checks")
+@tool
+async def pmm_list_advisor_checks(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List advisor checks (paginated)."""
+    return await _list("/v1/advisors/checks", limit, offset)
 
 
-@mcp.tool()
-def pmm_failed_advisor_checks(service_id: str) -> str:
-    """Get the failed advisor checks of a service.
-
-    Args:
-        service_id: Service id
-    """
-    return _call(get_client().get, "/v1/advisors/checks/failed", {"service_id": service_id})
+@tool
+async def pmm_failed_advisor_checks(
+    service_id: Annotated[str, Field(description="Service id (UUID)")],
+) -> str:
+    """Get the failed advisor checks of a service."""
+    return await _get("/v1/advisors/checks/failed", {"service_id": _id(service_id, "service_id")})
 
 
-@mcp.tool()
-def pmm_failed_services() -> str:
-    """List services that have failed advisor checks."""
-    return _call(get_client().get, "/v1/advisors/failedServices")
+@tool
+async def pmm_failed_services(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List services that have failed advisor checks (paginated)."""
+    return await _list("/v1/advisors/failedServices", limit, offset)
 
 
 # ── Backups & alerting ───────────────────────────────────────
 
 
-@mcp.tool()
-def pmm_list_backup_artifacts() -> str:
-    """List backup artifacts."""
-    return _call(get_client().get, "/v1/backups/artifacts")
+@tool
+async def pmm_list_backup_artifacts(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List backup artifacts (paginated)."""
+    return await _list("/v1/backups/artifacts", limit, offset)
 
 
-@mcp.tool()
-def pmm_list_scheduled_backups() -> str:
-    """List scheduled backups."""
-    return _call(get_client().get, "/v1/backups/scheduled")
+@tool
+async def pmm_list_scheduled_backups(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List scheduled backups (paginated)."""
+    return await _list("/v1/backups/scheduled", limit, offset)
 
 
-@mcp.tool()
-def pmm_list_backup_locations() -> str:
-    """List backup locations."""
-    return _call(get_client().get, "/v1/backups/locations")
+@tool
+async def pmm_list_backup_locations(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List backup locations (paginated)."""
+    return await _list("/v1/backups/locations", limit, offset)
 
 
-@mcp.tool()
-def pmm_list_restores() -> str:
-    """List restore history."""
-    return _call(get_client().get, "/v1/backups/restores")
+@tool
+async def pmm_list_restores(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List restore history (paginated)."""
+    return await _list("/v1/backups/restores", limit, offset)
 
 
-@mcp.tool()
-def pmm_list_alert_templates() -> str:
-    """List alert rule templates."""
-    return _call(get_client().get, "/v1/alerting/templates")
+@tool
+async def pmm_list_alert_templates(limit: Limit = 50, offset: Offset = 0) -> str:
+    """List alert rule templates (paginated)."""
+    return await _list("/v1/alerting/templates", limit, offset)
 
 
-@mcp.tool()
-def pmm_ha_status() -> str:
+@tool
+async def pmm_ha_status() -> str:
     """Get the PMM high-availability status."""
-    return _call(get_client().get, "/v1/ha/status")
+    return await _get("/v1/ha/status")
 
 
 # ── Query Analytics (QAN) ────────────────────────────────────
 
 
-@mcp.tool()
-def pmm_qan_report(
-    period_start: str,
-    period_end: str,
-    group_by: str = "queryid",
-    order_by: str = "-load",
-    limit: int = 10,
-    offset: int = 0,
+@tool
+async def pmm_qan_report(
+    period_start: Annotated[
+        str, Field(description="Start time, RFC3339 (e.g. 2026-01-01T00:00:00Z)")
+    ],
+    period_end: Annotated[str, Field(description="End time, RFC3339")],
+    group_by: Annotated[
+        str, Field(description="Group by: queryid, service_name, database, schema, ...")
+    ] = "queryid",
+    order_by: Annotated[str, Field(description="Sort column, prefix - for descending")] = "-load",
+    limit: Limit = 10,
+    offset: Offset = 0,
 ) -> str:
-    """Get the Query Analytics report (top queries) for a time range.
-
-    Args:
-        period_start: Start time, RFC3339 (e.g. 2026-01-01T00:00:00Z)
-        period_end: End time, RFC3339
-        group_by: Dimension to group by (queryid, service_name, database, schema, ...)
-        order_by: Sort column, prefix with - for descending (default: -load)
-        limit: Number of rows (default: 10)
-        offset: Row offset (default: 0)
-    """
+    """Get the Query Analytics report (top queries) for a time range."""
     body = {
         "period_start_from": period_start,
         "period_start_to": period_end,
@@ -261,22 +355,18 @@ def pmm_qan_report(
         "limit": limit,
         "offset": offset,
     }
-    return _call(get_client().post, "/v1/qan/metrics:getReport", body)
+    return _truncate(_dumps(await _fetch(get_client().post("/v1/qan/metrics:getReport", body))))
 
 
-@mcp.tool()
-def pmm_qan_query_example(
-    filter_by: str, group_by: str, period_start: str, period_end: str, limit: int = 5
+@tool
+async def pmm_qan_query_example(
+    filter_by: Annotated[str, Field(description="Value to filter on (e.g. the queryid)")],
+    group_by: Annotated[str, Field(description="Dimension of filter_by (e.g. queryid)")],
+    period_start: Annotated[str, Field(description="Start time, RFC3339")],
+    period_end: Annotated[str, Field(description="End time, RFC3339")],
+    limit: Annotated[int, Field(ge=1, le=50, description="Number of examples (1-50)")] = 5,
 ) -> str:
-    """Get example queries for a Query Analytics entry.
-
-    Args:
-        filter_by: Value to filter on (e.g. the queryid)
-        group_by: Dimension of filter_by (e.g. queryid)
-        period_start: Start time, RFC3339
-        period_end: End time, RFC3339
-        limit: Number of examples (default: 5)
-    """
+    """Get example queries for a Query Analytics entry."""
     body = {
         "filter_by": filter_by,
         "group_by": group_by,
@@ -284,46 +374,34 @@ def pmm_qan_query_example(
         "period_start_to": period_end,
         "limit": limit,
     }
-    return _call(get_client().post, "/v1/qan/query:getExample", body)
+    return _truncate(_dumps(await _fetch(get_client().post("/v1/qan/query:getExample", body))))
 
 
-@mcp.tool()
-def pmm_qan_health() -> str:
+@tool
+async def pmm_qan_health() -> str:
     """Check the Query Analytics health."""
-    return _call(get_client().get, "/v1/qan/health")
+    return await _get("/v1/qan/health")
 
 
 # ── Server entry points ─────────────────────────────────────
 
 
-def serve(transport: str = "stdio", host: str = "0.0.0.0", port: int = 8000):
-    """Serve the MCP server.
-
-    Args:
-        transport: "stdio", "sse", or "streamable-http" (default: stdio)
-        host: Host to bind (default: 0.0.0.0)
-        port: Port to bind (default: 8000)
-    """
-    if transport in ("sse", "streamable-http"):
-        logger.info(f"Starting MCP server in {transport.upper()} mode on {host}:{port}")
-        mcp.run(transport=transport, host=host, port=port)
-    else:
-        logger.info("Starting MCP server in stdio mode")
-        mcp.run()
-
-
 def main():
     """Entry point for mcp-pmm command (stdio mode)."""
-    serve(transport="stdio")
-
-
-def main_sse():
-    """Entry point for mcp-pmm-sse command (SSE mode on /sse)."""
-    host = os.getenv("MCP_HOST", "0.0.0.0")
-    port = int(os.getenv("MCP_PORT", "8000"))
-    serve(transport="sse", host=host, port=port)
+    logger.info("Starting MCP server in stdio mode")
+    mcp.run()
 
 
 def main_http():
-    """Entry point for mcp-pmm-http command (HTTP mode on /mcp)."""
-    serve(transport="streamable-http", host="0.0.0.0", port=8000)
+    """Entry point for mcp-pmm-http (stateless streamable HTTP on /mcp)."""
+    host = os.getenv("MCP_HOST", "0.0.0.0")
+    port = int(os.getenv("MCP_PORT", "8000"))
+    logger.info("Starting MCP server in streamable HTTP mode on %s:%s/mcp", host, port)
+    mcp.run(
+        transport="http",
+        host=host,
+        port=port,
+        path="/mcp",
+        stateless_http=True,
+        json_response=True,
+    )
