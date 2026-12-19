@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/dedsxc/mcp-pmm/compare/mcp-pmm-1.0.0...mcp-pmm-1.0.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* harden tools per MCP best practices ([#10](https://github.com/dedsxc/mcp-pmm/issues/10)) ([25092e4](https://github.com/dedsxc/mcp-pmm/commit/25092e41747b29f9648dc76e576bff46d81306de))
+
 ## 1.0.0 (2026-10-26)
 
 
